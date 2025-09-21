@@ -1,0 +1,356 @@
+// TETRIS para Arduino UNO + OLED 128x64 (Adafruit SSD1306) + Botões A/B/C/D
+// Funcional: next queue, hold, score, levels
+// Requisitos: Adafruit_SSD1306 e Adafruit_GFX
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <avr/pgmspace.h>
+
+// ===== CONFIG =====
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+const uint8_t COLS = 10;
+const uint8_t ROWS = 16;
+
+// cell size
+const uint8_t CELL_W = 6;
+const uint8_t CELL_H = 4;
+const uint8_t FIELD_X = 2;
+const uint8_t FIELD_Y = 0;
+
+// botões do joystick shield
+const uint8_t BTN_A = 2; // rotacionar
+const uint8_t BTN_B = 3; // direita
+const uint8_t BTN_C = 4; // soft drop
+const uint8_t BTN_D = 5; // esquerda
+
+// gameplay
+unsigned long lastFall = 0;
+unsigned long fallInterval = 700; // ms, ajustado por nível
+uint16_t score = 0;
+uint8_t level = 0;
+uint32_t linesCleared = 0;
+
+// input repeat
+unsigned long lastLR = 0;
+const unsigned long LR_DELAY = 120;
+
+// campo: 0 vazio, 1 ocupado
+uint8_t field[ROWS][COLS];
+
+// tetrominos em PROGMEM
+const uint16_t tetrominoData[7][4] PROGMEM = {
+  { 0x0F00, 0x2222, 0x00F0, 0x4444 },
+  { 0x0660, 0x0660, 0x0660, 0x0660 },
+  { 0x0E40, 0x4C40, 0x04E0, 0x4640 },
+  { 0x0E10, 0x2260, 0x08E0, 0x6440 },
+  { 0x0E80, 0x4460, 0x02E0, 0x6220 },
+  { 0x06C0, 0x4C80, 0x06C0, 0x4C80 },
+  { 0x0C60, 0x8C40, 0x0C60, 0x8C40 }
+};
+
+// estado da peça atual
+struct Piece {
+  int8_t x, y;
+  uint8_t type;
+  uint8_t rot;
+} cur;
+
+// hold
+int8_t holdPiece = -1;
+bool holdUsed = false;
+
+// next queue (3)
+uint8_t nextQueue[3];
+
+// protótipos
+void newPiece();
+uint16_t getTet(uint8_t t, uint8_t r);
+bool collides(int nx, int ny, uint8_t nt, uint8_t nr);
+void lockPiece();
+void clearLines();
+void draw();
+void drawCell(int row, int col);
+int8_t popNext();
+void shuffleBagInit();
+uint8_t bag[7];
+int bagIndex = 7;
+
+// ===== utilidades PROGMEM =====
+uint16_t getTet(uint8_t t, uint8_t r) {
+  return pgm_read_word(&(tetrominoData[t][r & 3]));
+}
+
+// ===== inicialização =====
+void setup() {
+  Serial.begin(115200);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("SSD1306 nao encontrado"));
+    for (;;) {}
+  }
+
+  pinMode(BTN_A, INPUT_PULLUP);
+  pinMode(BTN_B, INPUT_PULLUP);
+  pinMode(BTN_C, INPUT_PULLUP);
+  pinMode(BTN_D, INPUT_PULLUP);
+
+  randomSeed(analogRead(A5));
+
+  // limpa campo
+  for (int r=0;r<ROWS;r++) for (int c=0;c<COLS;c++) field[r][c]=0;
+
+  // inicializa next e bag
+  shuffleBagInit();
+  for (int i=0;i<3;i++) nextQueue[i] = popNext();
+
+  newPiece();
+  draw();
+}
+
+// ===== bag de peças =====
+void shuffleBagInit() {
+  for (int i=0;i<7;i++) bag[i] = i;
+  for (int i=6;i>0;i--) {
+    int j = random(0, i+1);
+    uint8_t tmp = bag[i];
+    bag[i] = bag[j];
+    bag[j] = tmp;
+  }
+  bagIndex = 0;
+}
+
+int8_t popNext() {
+  if (bagIndex >= 7) shuffleBagInit();
+  return bag[bagIndex++];
+}
+
+// ===== spawn de nova peça =====
+void newPiece() {
+  cur.type = nextQueue[0];
+  nextQueue[0] = nextQueue[1];
+  nextQueue[1] = nextQueue[2];
+  nextQueue[2] = popNext();
+
+  cur.rot = 0;
+  cur.x = 3;
+  cur.y = -1;
+  holdUsed = false;
+}
+
+// ===== colisão =====
+bool collides(int nx, int ny, uint8_t nt, uint8_t nr) {
+  uint16_t data = getTet(nt, nr);
+  for (int py=0; py<4; py++) {
+    for (int px=0; px<4; px++) {
+      if (data & (1 << (15 - (py*4 + px)))) {
+        int fx = nx + px;
+        int fy = ny + py;
+        if (fx < 0 || fx >= COLS) return true;
+        if (fy >= ROWS) return true;
+        if (fy >= 0 && field[fy][fx]) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// ===== lock piece =====
+void lockPiece() {
+  uint16_t data = getTet(cur.type, cur.rot);
+  for (int py=0; py<4; py++) {
+    for (int px=0; px<4; px++) {
+      if (data & (1 << (15 - (py*4 + px)))) {
+        int fx = cur.x + px;
+        int fy = cur.y + py;
+        if (fy >= 0 && fy < ROWS && fx >= 0 && fx < COLS) field[fy][fx] = 1;
+      }
+    }
+  }
+  clearLines();
+  newPiece();
+}
+
+// ===== limpar linhas completas =====
+void clearLines() {
+  uint8_t lines = 0;
+  for (int r=ROWS-1; r>=0; r--) {
+    bool full = true;
+    for (int c=0;c<COLS;c++) if (!field[r][c]) { full = false; break; }
+    if (full) {
+      for (int rr=r; rr>0; rr--) for (int cc=0;cc<COLS;cc++) field[rr][cc] = field[rr-1][cc];
+      for (int cc=0; cc<COLS; cc++) field[0][cc]=0;
+      r++;
+      lines++;
+    }
+  }
+  if (lines) {
+    uint16_t add = 0;
+    if (lines == 1) add = 40*(level+1);
+    else if (lines == 2) add = 100*(level+1);
+    else if (lines == 3) add = 300*(level+1);
+    else if (lines >= 4) add = 1200*(level+1);
+    score += add;
+    linesCleared += lines;
+    uint8_t newLevel = linesCleared / 10;
+    if (newLevel > level) {
+      level = newLevel;
+      if (fallInterval > 100) fallInterval = max(100UL, fallInterval - 60);
+    }
+  }
+}
+
+// ===== hold =====
+void doHold() {
+  if (holdUsed) return;
+  if (holdPiece == -1) {
+    holdPiece = cur.type;
+    newPiece();
+  } else {
+    uint8_t tmp = holdPiece;
+    holdPiece = cur.type;
+    cur.type = tmp;
+    cur.rot = 0;
+    cur.x = 3; cur.y = -1;
+    if (collides(cur.x, cur.y, cur.type, cur.rot)) {
+      for (int r=0;r<ROWS;r++) for (int c=0;c<COLS;c++) field[r][c]=0;
+      score = 0; level = 0; linesCleared = 0; fallInterval = 700;
+      shuffleBagInit();
+      for (int i=0;i<3;i++) nextQueue[i] = popNext();
+      newPiece();
+    }
+  }
+  holdUsed = true;
+}
+
+// ===== desenho =====
+void drawCell(int row, int col) {
+  int x = FIELD_X + col * CELL_W;
+  int y = FIELD_Y + row * CELL_H;
+  display.fillRect(x, y, CELL_W-1, CELL_H-1, SSD1306_WHITE);
+}
+
+void drawMiniPiece(int sx, int sy, uint8_t t, uint8_t r) {
+  uint16_t data = getTet(t,r);
+  const int MW = 3; const int MH = 2;
+  for (int py=0; py<4; py++) for (int px=0; px<4; px++) {
+    if (data & (1 << (15 - (py*4 + px)))) {
+      int x = sx + px * MW;
+      int y = sy + py * MH;
+      display.fillRect(x, y, MW-1, MH-1, SSD1306_WHITE);
+    }
+  }
+}
+
+void draw() {
+  display.clearDisplay();
+
+  for (int r=0;r<ROWS;r++) for (int c=0;c<COLS;c++) if (field[r][c]) drawCell(r,c);
+
+  uint16_t data = getTet(cur.type, cur.rot);
+  for (int py=0; py<4; py++) for (int px=0; px<4; px++) {
+    if (data & (1 << (15 - (py*4 + px)))) {
+      int fx = cur.x + px;
+      int fy = cur.y + py;
+      if (fy >= 0 && fx >= 0 && fx < COLS && fy < ROWS) drawCell(fy, fx);
+    }
+  }
+
+  display.drawRect(FIELD_X-1, FIELD_Y-1, COLS*CELL_W+1, ROWS*CELL_H+1, SSD1306_WHITE);
+int panelX = FIELD_X + COLS*CELL_W + 6;
+display.setTextSize(1);
+display.setTextColor(SSD1306_WHITE);
+
+int y = 0;
+display.setCursor(panelX, y);
+display.print(F("PROX"));
+for (int i=0;i<3;i++) drawMiniPiece(panelX, y + 8 + i*12, nextQueue[i], 0);
+
+y += 8 + 3*12 + 2;  // 3 mini-peças + um espaçamento
+display.setCursor(panelX, y);
+display.print(F("PONTOS"));
+y += 8; // altura do texto
+display.setCursor(panelX, y);
+display.print(score);
+
+y += 10; // espaçamento antes do nível
+display.setCursor(panelX, y);
+display.print(F("LVL "));
+display.print(level);
+
+
+  display.display();
+}
+
+// ===== loop principal =====
+void loop() {
+  unsigned long now = millis();
+
+  // leitura dos botões (LOW = pressionado)
+  bool leftBtn  = !digitalRead(BTN_D);
+  bool rightBtn = !digitalRead(BTN_B);
+  bool downBtn  = !digitalRead(BTN_C);
+  bool rotateBtn = !digitalRead(BTN_A);
+  // hold (botão extra, se quiser, ex: BTN_E)
+  // bool holdBtn = !digitalRead(BTN_E);
+
+  // temporizadores separados
+  static unsigned long lastLeft = 0;
+  static unsigned long lastRight = 0;
+  static unsigned long lastDown = 0;
+  static bool lastRotate = false;
+
+  // mover esquerda
+  if (leftBtn && (now - lastLeft > LR_DELAY)) {
+    if (!collides(cur.x - 1, cur.y, cur.type, cur.rot)) cur.x--;
+    lastLeft = now;
+  }
+
+  // mover direita
+  if (rightBtn && (now - lastRight > LR_DELAY)) {
+    if (!collides(cur.x + 1, cur.y, cur.type, cur.rot)) cur.x++;
+    lastRight = now;
+  }
+
+  // soft drop
+  if (downBtn && (now - lastDown > LR_DELAY)) {
+    if (!collides(cur.x, cur.y + 1, cur.type, cur.rot)) {
+      cur.y++;
+      score += 1; // pontos por soft drop
+    }
+    lastDown = now;
+  }
+
+  // rotação
+  if (rotateBtn && !lastRotate) {
+    uint8_t nr = (cur.rot + 1) & 3;
+    if (!collides(cur.x, cur.y, cur.type, nr)) cur.rot = nr;
+    else {
+      // tentativa simples de kick
+      if (!collides(cur.x+1, cur.y, cur.type, nr)) cur.x++;
+      else if (!collides(cur.x-1, cur.y, cur.type, nr)) cur.x--;
+    }
+  }
+  lastRotate = rotateBtn;
+
+  // queda automática
+  if (now - lastFall >= fallInterval) {
+    lastFall = now;
+    if (!collides(cur.x, cur.y + 1, cur.type, cur.rot)) cur.y++;
+    else {
+      if (cur.y < 0) { // game over
+        for (int r=0;r<ROWS;r++) for (int c=0;c<COLS;c++) field[r][c]=0;
+        score = 0; level = 0; linesCleared = 0; fallInterval = 700;
+        shuffleBagInit();
+        for (int i=0;i<3;i++) nextQueue[i] = popNext();
+        newPiece();
+      } else lockPiece();
+    }
+  }
+
+  draw(); // desenhar uma vez por loop
+}
